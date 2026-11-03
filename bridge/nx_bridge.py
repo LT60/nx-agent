@@ -164,8 +164,43 @@ def ensure_dirs():
             "或在 Journal Manager 里播放前先切到该目录。"
         )
     for d in (QUEUE_IN, QUEUE_OUT, STATE_DIR):
-        if not os.path.isdir(d):
-            os.makedirs(d)
+        os.makedirs(d, exist_ok=True)
+
+
+class QueueLock:
+    """同一队列只允许一个消费者；锁由 OS 随文件句柄/进程结束释放。
+
+    文件会保留，不能用“文件存在”判断占用，也不要删除/替换仍被持有的锁文件。
+    这里只防本地可信桥接误开多份，不是队列的访问权限或消息认证机制。
+    """
+
+    def __init__(self, state_dir):
+        self.path = os.path.join(os.path.realpath(state_dir), "bridge.lock")
+        self.file = None
+
+    def __enter__(self):
+        handle = open(self.path, "a+b")
+        try:
+            handle.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            handle.close()
+            raise BridgeError(
+                "同一任务队列已有桥接占用，或无法获取独占锁：%s；"
+                "本次启动已退出，不会抢任务或覆盖心跳。原始错误：%s"
+                % (self.path, exc)
+            ) from exc
+        self.file = handle
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.file.close()
+        self.file = None
 
 
 def write_json(path, obj):
@@ -953,13 +988,7 @@ def write_heartbeat(mode, loops, done, started, note=None, stale_skipped=0):
         pass
 
 
-def main(argv):
-    try:
-        ensure_dirs()
-    except BridgeError as exc:
-        sys.stderr.write("[nx_bridge] %s\n" % exc)
-        return 2
-
+def _main_locked(argv):
     watch = "--watch" in argv
     once = "--once" in argv
     # 不带参数时默认常驻：手工在 NX 的 Journal Manager 里播放就是这种情况，
@@ -1072,6 +1101,24 @@ def main(argv):
 
     write_heartbeat(mode, loops, done, started, note=exit_note, stale_skipped=stale_skipped)
     return 0
+
+
+def main(argv):
+    try:
+        ensure_dirs()
+    except (BridgeError, OSError) as exc:
+        sys.stderr.write("[nx_bridge] %s\n" % exc)
+        return 2
+    try:
+        # 必须先拿锁：失败的第二实例连 bridge.pid/heartbeat 都不能写。
+        with QueueLock(STATE_DIR):
+            return _main_locked(argv)
+    except BridgeError as exc:
+        sys.stderr.write("[nx_bridge] %s\n" % exc)
+        return 3
+    except OSError as exc:
+        sys.stderr.write("[nx_bridge] 无法打开队列锁：%s\n" % exc)
+        return 3
 
 
 if __name__ == "__main__":

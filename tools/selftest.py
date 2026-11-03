@@ -486,6 +486,13 @@ def t_bridge_outside_nx():
 
 # ---------------------------------------------------------------- 7. 快照
 
+def t_bridge_single_instance():
+    code, out, err = run([PY, os.path.join(ROOT, "tools", "test_bridge_lock.py")],
+                         env={"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"})
+    record("同队列单实例锁（真实子进程，不启动 NX）", code == 0,
+           (out + err).strip())
+
+
 def t_snapshot_roundtrip():
     """拍快照 → 改坏 → 回滚，验证内容真的退回来了。
 
@@ -1812,6 +1819,7 @@ ALL_TESTS = [
     t_bridge_probe_heartbeat,
     t_bridge_stale_queue,
     t_bridge_cam_tree,
+    t_bridge_single_instance,
     t_snapshot_roundtrip,
     t_template_loop,
     t_preflight_runs,
