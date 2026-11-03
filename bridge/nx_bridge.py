@@ -95,10 +95,13 @@ NX 主线程一直在 while 循环里，NX 窗口会显示「未响应」，直�
 """
 
 import json
+import hashlib
+import math
 import os
 import sys
 import time
 import traceback
+import uuid
 
 # ---------------------------------------------------------------- NX 环境
 
@@ -154,7 +157,9 @@ STALE_SECONDS_DEFAULT = 1800
 
 
 class BridgeError(Exception):
-    pass
+    def __init__(self, message, details=None):
+        super().__init__(message)
+        self.details = details
 
 
 def ensure_dirs():
@@ -845,6 +850,305 @@ def cmd_stop(args):
     return {"stop": True}
 
 
+# ---------------------------------------------------- 有限范围 CAM 参数快照
+# 有意留在单文件 journal 中；纯数据校验/比较也可在 NX 外导入使用。
+CAM_CONFIG_SCHEMA = "nx-agent.cam-config.v1"
+CAM_CONFIG_SESSION = uuid.uuid4().hex
+CAM_CONFIG_FIELDS = {
+    "cut_feed": "FeedCutBuilder",
+    "approach_feed": "FeedApproachBuilder",
+    "retract_feed": "FeedRetractBuilder",
+    "spindle_rpm": "SpindleRpmBuilder",
+}
+CAM_FEED_UNITS = ("NotSet", "PerMinute", "PerRevolution", "Rapid", "CutPercent")
+
+
+def _cam_number(value):
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+        raise BridgeError("CAM 参数必须是有限、非负的数值")
+    return value
+
+
+def _cam_literal(leaf):
+    """v1 只恢复数值，不把表达式悄悄压成计算结果。"""
+    expression = getattr(leaf, "ExpressionString", "")
+    if expression:
+        try:
+            float(expression)
+        except (TypeError, ValueError):
+            raise BridgeError("v1 不支持表达式参数 %r；请用完整部件备份" % expression)
+    return {"value": _cam_number(leaf.Value),
+            "inherited": bool(leaf.InheritanceStatus)}
+
+
+def _cam_read_field(feeds, field):
+    leaf = getattr(feeds, CAM_CONFIG_FIELDS[field])
+    state = _cam_literal(leaf)
+    if field != "spindle_rpm":
+        unit = leaf.Unit
+        state["unit"] = next(
+            (name for name in CAM_FEED_UNITS
+             if unit == getattr(NXOpen.CAM.FeedRateUnit, name)), None)
+        if state["unit"] is None:
+            raise BridgeError("不支持的进给单位：%s" % unit)
+    else:
+        # RPM 是不是当前控制模式也要记住，不能只存界面上显示的数字。
+        mode = feeds.SpindleModeBuilder
+        state["mode"] = {"value": int(mode.Value),
+                         "inherited": bool(mode.InheritanceStatus)}
+        state["rpm_toggle"] = int(feeds.SpindleRpmToggle)
+        state["surface_speed"] = _cam_literal(feeds.SurfaceSpeedBuilder)
+    return state
+
+
+def _cam_write_literal(leaf, state):
+    leaf.InheritanceStatus = False
+    leaf.Value = state["value"]
+    leaf.InheritanceStatus = state["inherited"]
+
+
+def _cam_write_field(feeds, field, state):
+    leaf = getattr(feeds, CAM_CONFIG_FIELDS[field])
+    if field == "spindle_rpm":
+        _cam_write_literal(feeds.SurfaceSpeedBuilder, state["surface_speed"])
+        _cam_write_literal(feeds.SpindleModeBuilder, state["mode"])
+        feeds.SpindleRpmToggle = state["rpm_toggle"]
+    else:
+        leaf.Unit = getattr(NXOpen.CAM.FeedRateUnit, state["unit"])
+    _cam_write_literal(leaf, state)
+
+
+def _cam_context():
+    session = get_session()
+    part = get_work_part()
+    cam = get_cam(part)
+    if cam is None:
+        raise BridgeError("当前部件没有 CAM 设置")
+    if not part.FullPath:
+        raise BridgeError("请先给部件指定保存路径，再创建配置快照")
+    return session, cam, {
+        "bridge_session": CAM_CONFIG_SESSION,
+        "part_path": os.path.normcase(os.path.realpath(str(part.FullPath))),
+        "part_tag": int(part.Tag),
+        "units": str(part.PartUnits),
+        "nx_version": str(session.GetEnvironmentVariableValue("UGII_VERSION")),
+    }
+
+
+def _cam_capture(names, fields):
+    if (not isinstance(names, list) or not names
+            or any(not isinstance(n, str) or not n for n in names)
+            or len(set(names)) != len(names)):
+        raise BridgeError("operations 必须是非空、不重复的工序名称列表")
+    if (not isinstance(fields, list) or not fields
+            or any(f not in CAM_CONFIG_FIELDS for f in fields)
+            or len(set(fields)) != len(fields)):
+        raise BridgeError("fields 仅支持：%s" % ", ".join(CAM_CONFIG_FIELDS))
+    session, cam, context = _cam_context()
+    available = iter_operations(cam)
+    rows = []
+    for name in names:
+        found = [op for op in available if str(op.Name) == name]
+        if len(found) != 1:
+            raise BridgeError("工序不存在或名称不唯一，拒绝猜测对象：%s" % name)
+        op = found[0]
+        builder = cam.CreateFeedsBuilder([op])
+        try:
+            parameters = {}
+            for field in fields:
+                try:
+                    parameters[field] = _cam_read_field(builder.FeedsBuilder, field)
+                except Exception as exc:
+                    raise BridgeError("工序 %s 的参数 %s 无法完整快照：%s"
+                                      % (name, field, exc)) from exc
+            rows.append({
+                "name": name, "tag": int(op.Tag),
+                "journal_id": str(op.JournalIdentifier),
+                "type": type(op).__module__ + "." + type(op).__name__,
+                "parameters": parameters,
+            })
+        finally:
+            builder.Destroy()
+    return {"schema": CAM_CONFIG_SCHEMA, "context": context, "fields": fields,
+            "operations": rows}
+
+
+def validate_cam_config(data):
+    """离线可跑，拒绝未知 schema/参数、畸形记录和非有限数值。"""
+    if not isinstance(data, dict) or data.get("schema") != CAM_CONFIG_SCHEMA:
+        raise BridgeError("不是受支持的 CAM 配置快照")
+    context = data.get("context", {})
+    if (not isinstance(context, dict)
+            or set(context) != {"bridge_session", "part_path", "part_tag", "units", "nx_version"}
+            or any(not isinstance(context[k], str) or not context[k]
+                   for k in ("bridge_session", "part_path", "units", "nx_version"))
+            or type(context["part_tag"]) is not int):
+        raise BridgeError("快照缺少有效的部件/会话身份")
+    fields = data.get("fields")
+    if (not isinstance(fields, list) or not fields
+            or any(not isinstance(f, str) or f not in CAM_CONFIG_FIELDS for f in fields)
+            or len(set(fields)) != len(fields)):
+        raise BridgeError("快照包含不支持或重复的参数")
+    rows = data.get("operations")
+    if not isinstance(rows, list) or not rows:
+        raise BridgeError("快照没有工序")
+    seen = set()
+
+    def literal(state, extra=()):
+        if (not isinstance(state, dict)
+                or set(state) != {"value", "inherited"}.union(extra)
+                or type(state["inherited"]) is not bool):
+            raise BridgeError("参数记录不完整或包含不支持的属性")
+        _cam_number(state["value"])
+
+    for row in rows:
+        if (not isinstance(row, dict)
+                or set(row) != {"name", "tag", "journal_id", "type", "parameters"}
+                or any(not isinstance(row[k], str) or not row[k]
+                       for k in ("name", "journal_id", "type"))
+                or type(row["tag"]) is not int
+                or row["name"] in seen):
+            raise BridgeError("快照工序身份无效或重复")
+        seen.add(row["name"])
+        params = row["parameters"]
+        if not isinstance(params, dict) or set(params) != set(fields):
+            raise BridgeError("快照参数覆盖范围不一致")
+        for field, state in params.items():
+            if field != "spindle_rpm":
+                literal(state, ("unit",))
+                if state["unit"] not in CAM_FEED_UNITS:
+                    raise BridgeError("快照包含未知进给单位")
+            else:
+                literal(state, ("mode", "rpm_toggle", "surface_speed"))
+                literal(state["mode"])
+                if type(state["mode"]["value"]) is not int or type(state["rpm_toggle"]) is not int:
+                    raise BridgeError("主轴模式必须是整数")
+                literal(state["surface_speed"])
+    return data
+
+
+def _cam_equal(left, right):
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(_cam_equal(left[k], right[k]) for k in left)
+    if type(left) in (int, float) and type(right) in (int, float):
+        return math.isclose(left, right, rel_tol=1e-9, abs_tol=1e-8)
+    return type(left) is type(right) and left == right
+
+
+def compare_cam_configs(before, after):
+    """只比较快照声明覆盖的参数；不同对象/范围不冒充可比配置。"""
+    validate_cam_config(before)
+    validate_cam_config(after)
+    if before["context"] != after["context"]:
+        raise BridgeError("快照不属于同一桥接会话/部件/版本；v1 不支持跨会话恢复")
+    if set(before["fields"]) != set(after["fields"]):
+        raise BridgeError("两份快照的参数范围不同")
+    first = {row["name"]: row for row in before["operations"]}
+    second = {row["name"]: row for row in after["operations"]}
+    if first.keys() != second.keys():
+        raise BridgeError("两份快照的工序范围不同")
+    changes = []
+    for name, row in first.items():
+        other = second[name]
+        if any(row[k] != other[k] for k in ("tag", "journal_id", "type")):
+            raise BridgeError("工序身份已变化，拒绝按相似名称恢复：%s" % name)
+        for field, state in row["parameters"].items():
+            if not _cam_equal(state, other["parameters"][field]):
+                changes.append({"operation": name, "field": field, "before": state,
+                                "after": other["parameters"][field]})
+    return {"change_count": len(changes), "changes": changes}
+
+
+def load_cam_config(path):
+    if not path or os.path.getsize(path) > 2 * 1024 * 1024:
+        raise BridgeError("快照路径为空或文件超过 2 MiB")
+    with open(path, encoding="utf-8") as stream:
+        return validate_cam_config(json.load(stream))
+
+
+def _cam_save(data, prefix):
+    # 内部产物固定在仓库内，不能通过快照内容指定输出目的地。
+    folder = os.path.join(STATE_DIR, "cam_snapshots")
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, "%s-%s-%s.json" %
+                        (prefix, time.strftime("%Y%m%d-%H%M%S"), uuid.uuid4().hex[:12]))
+    stored = dict(data, created_at=time.strftime("%Y-%m-%d %H:%M:%S"))
+    with open(path, "x", encoding="utf-8") as stream:
+        json.dump(stored, stream, ensure_ascii=False, indent=2, allow_nan=False)
+    return path
+
+
+@command("cam_snapshot")
+def cmd_cam_snapshot(args):
+    data = _cam_capture(args.get("operations"),
+                        args.get("fields", list(CAM_CONFIG_FIELDS)))
+    validate_cam_config(data)
+    path = _cam_save(data, "snapshot")
+    return {"snapshot": path, "operation_count": len(data["operations"]),
+            "fields": data["fields"], "scope": "同一桥接会话、同一打开部件；只覆盖所列参数"}
+
+
+@command("cam_restore")
+def cmd_cam_restore(args):
+    target = load_cam_config(args.get("snapshot"))
+    names = [row["name"] for row in target["operations"]]
+    current = _cam_capture(names, target["fields"])
+    diff = compare_cam_configs(current, target)
+    # 这是变化检测，不是认证：防预览之后参数/目标快照又变了。
+    token = hashlib.sha256(json.dumps([current, target], sort_keys=True,
+                                     ensure_ascii=True).encode("utf-8")).hexdigest()
+    report = dict(diff, dry_run=True, expected_state=token,
+                  hint="仅预览；实际恢复需 dry_run=false 并带上本次 expected_state")
+    if args.get("dry_run", True) is not False:
+        return report
+    if args.get("expected_state") != token:
+        raise BridgeError("参数或快照已变化，或缺少 expected_state；请重新预览恢复差异")
+    report["dry_run"] = False
+    if not diff["changes"]:
+        return dict(report, restored=True, verified=True, backup=None)
+    backup = _cam_save(current, "prerestore")
+    session, cam, unused = _cam_context()
+    mark = session.SetUndoMark(NXOpen.Session.MarkVisibility.Visible, "CAM configuration restore")
+    attempted = []
+    try:
+        operations = {int(op.Tag): op for op in iter_operations(cam)}
+        for row in target["operations"]:
+            changed = [item["field"] for item in diff["changes"]
+                       if item["operation"] == row["name"]]
+            if not changed:
+                continue
+            builder = cam.CreateFeedsBuilder([operations[row["tag"]]])
+            try:
+                attempted.append(row["name"])
+                for field in changed:
+                    _cam_write_field(builder.FeedsBuilder, field, row["parameters"][field])
+                builder.Commit()
+            finally:
+                builder.Destroy()
+        actual = _cam_capture(names, target["fields"])
+        if compare_cam_configs(target, actual)["change_count"]:
+            raise BridgeError("恢复后回读不一致")
+    except Exception as exc:
+        rollback_error = None
+        try:
+            session.UndoToMark(mark, None)
+            remaining = compare_cam_configs(current, _cam_capture(names, target["fields"]))
+            if remaining["change_count"]:
+                raise BridgeError("撤回后回读仍不一致")
+        except Exception as undo_exc:
+            rollback_error = str(undo_exc)
+        raise BridgeError("CAM 参数恢复失败；不要盲目重试", details={
+            "restored": False, "error": str(exc), "backup": backup,
+            "attempted_operations": attempted, "rolled_back": rollback_error is None,
+            "rollback_error": rollback_error,
+            "requires_manual_recovery": rollback_error is not None,
+        }) from exc
+    # 保留可见 undo mark 供人撤回，不擅自清理。
+    return dict(report, restored=True, verified=True, backup=backup,
+                requires_regeneration=True,
+                hint="参数已回读核对；未保存部件、未重生成刀路、未覆盖 NC，须重新生成并验证")
+
+
 # ---------------------------------------------------------------- 主循环
 
 def handle_one(req_path):
@@ -896,7 +1200,10 @@ def handle_one(req_path):
         )
         return cmd == "stop"
     except BridgeError as exc:
-        write_json(out_path, {"id": req_id, "ok": False, "error": str(exc), "kind": "BridgeError"})
+        error = {"id": req_id, "ok": False, "error": str(exc), "kind": "BridgeError"}
+        if exc.details is not None:
+            error["details"] = exc.details
+        write_json(out_path, error)
         return False
     except Exception:
         write_json(

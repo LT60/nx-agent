@@ -10,7 +10,7 @@ selftest.py -- 全项目离线自检
 「校验层本身是对的」——否则等 NX 装好了，出了问题你分不清是
 NX 那边的问题还是校验器自己的 bug。
 
-它覆盖 27 项，分五组：
+检查项以实际输出为准，分五组：
   A 静态与判据  全部脚本语法 / nc_lint 能否抓出样例里埋的错 / nc_diff 能否分级
   B MCP 协议    握手 / 工具列表 / 工具调用 / 桥接离线时立即失败 / 路径边界
   C 桥接行为    心跳判活 / 队列过期隔离 / CAM 树遍历 / NX 外优雅报错 / 预览
@@ -490,6 +490,13 @@ def t_bridge_single_instance():
     code, out, err = run([PY, os.path.join(ROOT, "tools", "test_bridge_lock.py")],
                          env={"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"})
     record("同队列单实例锁（真实子进程，不启动 NX）", code == 0,
+           (out + err).strip())
+
+
+def t_cam_config_roundtrip():
+    code, out, err = run([PY, os.path.join(ROOT, "tools", "test_cam_config.py")],
+                         env={"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"})
+    record("CAM 参数快照/恢复（离线桩；NX 真机需单独验收）", code == 0,
            (out + err).strip())
 
 
@@ -1820,6 +1827,7 @@ ALL_TESTS = [
     t_bridge_stale_queue,
     t_bridge_cam_tree,
     t_bridge_single_instance,
+    t_cam_config_roundtrip,
     t_snapshot_roundtrip,
     t_template_loop,
     t_preflight_runs,

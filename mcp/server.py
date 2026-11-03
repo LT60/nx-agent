@@ -139,6 +139,8 @@ PATH_ARGS = {
     "nx_screenshot": {"out_path": "out"},
     "nx_preview": {"out_dir": "out"},
     "nx_snapshot": {"out_dir": "out"},
+    "nx_cam_restore": {"snapshot": "in"},
+    "cam_config_diff": {"before": "in", "after": "in"},
     "nx_api_lookup": {"nx_dir": "in"},
 }
 
@@ -250,6 +252,8 @@ TIMEOUT_BY_CMD = {
     "screenshot": 90,
     "save_part": 120,
     "snapshot": 180,
+    "cam_snapshot": 120,
+    "cam_restore": 120,
     "open_part": 180,
     "new_part": 180,
     "run_journal": 600,
@@ -619,6 +623,47 @@ TOOLS = [
         },
     },
     {
+        "name": "nx_cam_snapshot",
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+        "description": "保存所选工序的有限范围 CAM 参数到仓库 state/cam_snapshots。只读模型，不保存部件。v1 支持数值进给和主轴转速，不支持公式或跨桥接会话恢复；不是完整 CAM/.prt 备份。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "operations": {"type": "array", "items": {"type": "string"}, "minItems": 1,
+                               "uniqueItems": True, "description": "精确且唯一的工序名称"},
+                "fields": {"type": "array", "items": {"type": "string", "enum": [
+                    "cut_feed", "approach_feed", "retract_feed", "spindle_rpm"]},
+                    "minItems": 1, "uniqueItems": True,
+                    "description": "默认全部四项；接口不支持时明确失败，可缩小范围"},
+            },
+            "required": ["operations"],
+        },
+    },
+    {
+        "name": "nx_cam_restore",
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
+        "description": "默认仅预览 CAM 配置恢复差异，检查同一桥接会话/部件/工序身份。实际恢复需 dry_run=false 并提交预览返回的 expected_state；恢复前留存现状、失败尝试撤回、恢复后回读。不会保存部件、生成刀路或覆盖 NC。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "snapshot": {"type": "string"},
+                "dry_run": {"type": "boolean", "default": True},
+                "expected_state": {"type": "string", "description": "最近一次预览返回的状态标识"},
+            },
+            "required": ["snapshot"],
+        },
+    },
+    {
+        "name": "cam_config_diff",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "description": "离线比较两份同范围、同对象 CAM 参数快照，不依赖 NX/许可证。只报告记录参数的变化，不判断加工质量。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"before": {"type": "string"}, "after": {"type": "string"}},
+            "required": ["before", "after"],
+        },
+    },
+    {
         "name": "nc_validate",
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},  # 只读 NC 文件与机床配置
         "description": "对后处理产出的 G 代码做静态体检（行程超限、安全平面下 G00、刀具未登记、缺 M30、S/F 越界、刀补未取消等）。不需要 NX 在线，是上机前的强制关卡。",
@@ -663,6 +708,17 @@ def handle_tools_call(name, arguments):
     # 路径先过边界校验：越界的写、不存在的读，都在碰 NX 之前就报错，
     # 而不是等桥接那边跑到一半才发现文件打不开。
     arguments = apply_path_policy(name, arguments)
+
+    if name == "cam_config_diff":
+        import importlib.util
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "bridge", "nx_bridge.py")
+        spec = importlib.util.spec_from_file_location("_cam_config_diff", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        report = module.compare_cam_configs(module.load_cam_config(arguments["before"]),
+                                            module.load_cam_config(arguments["after"]))
+        return json.dumps(report, ensure_ascii=False, indent=2), False
 
     if name == "nx_status":
         status = bridge_status()
@@ -837,6 +893,16 @@ def handle_tools_call(name, arguments):
             "show3d": arguments.get("show3d", True),
         }),
         "nx_snapshot": ("snapshot", {"out_dir": arguments.get("out_dir")}),
+        "nx_cam_snapshot": ("cam_snapshot", {
+            "operations": arguments.get("operations"),
+            "fields": arguments.get("fields", [
+                "cut_feed", "approach_feed", "retract_feed", "spindle_rpm"]),
+        }),
+        "nx_cam_restore": ("cam_restore", {
+            "snapshot": arguments.get("snapshot"),
+            "dry_run": arguments.get("dry_run", True),
+            "expected_state": arguments.get("expected_state"),
+        }),
         "nx_save_part": ("save_part", {}),
     }
     if name not in mapping:
